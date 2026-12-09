@@ -1,0 +1,14 @@
+# Environment
+.env
+env/
+venv/
+
+# Python generated files
+__pycache__/
+*.py[cod]
+
+# IDE
+.vscode/
+
+# Logs
+*.log
