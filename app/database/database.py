@@ -1,4 +1,3 @@
-
 import os
 from pathlib import Path
 
@@ -49,13 +48,6 @@ if TIDB_SSL_CA:
     }
 
 # Create the database engine.
-engine = create_engine(
-    DATABASE_URL,
-    connect_args=connect_args,
-    pool_pre_ping=True,
-    pool_recycle=3600,
-)
-
 engine = create_engine(
     DATABASE_URL,
     connect_args=connect_args,

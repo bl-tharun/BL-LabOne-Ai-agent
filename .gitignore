@@ -12,3 +12,7 @@ __pycache__/
 
 # Logs
 *.log
+
+# Spreadsheets / team data
+*.xlsx
+*.csv

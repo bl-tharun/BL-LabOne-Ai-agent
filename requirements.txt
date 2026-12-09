@@ -9,10 +9,6 @@ SQLAlchemy==2.1.9
 # Used for connecting SQLAlchemy to TiDB Cloud
 PyMySQL==1.2.4
 
-# Psycopg2 - PostgreSQL database driver
-# Used when connecting to a local PostgreSQL database
-psycopg2-binary==2.9.13
-
 # Pandas - Read, process, clean and validate Excel and CSV files
 # Used in Team Import functionality
 pandas==3.1.2

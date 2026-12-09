@@ -1,5 +1,5 @@
-
 import logging
+from pathlib import Path
 
 from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
 from sqlalchemy.orm import Session
@@ -21,7 +21,7 @@ def upload_team_file(
     file: UploadFile = File(...),
     db: Session = Depends(get_db),
 ):
-    """Upload an Excel or CSV file and import employee records."""
+    """Upload an Excel or CSV file and import or update employee records."""
 
     if not file.filename:
         raise HTTPException(
@@ -29,17 +29,16 @@ def upload_team_file(
             detail="Please select a file.",
         )
 
-    file_extension = file.filename.lower().rsplit(".", 1)[-1]
+    file_extension = Path(file.filename).suffix.lower()
 
-    if file_extension not in {"csv", "xlsx"}:
+    if file_extension not in {".csv", ".xlsx"}:
         raise HTTPException(
             status_code=400,
             detail="Only CSV and XLSX files are supported.",
         )
 
     try:
-        result = process_employee_file(file, db)
-        return result
+        return process_employee_file(file, db)
 
     except ValueError as error:
         raise HTTPException(
