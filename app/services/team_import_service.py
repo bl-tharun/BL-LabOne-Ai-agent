@@ -1,12 +1,16 @@
+import io
+import json
 import logging
 import math
 import re
 import uuid
-from collections import Counter
+import zipfile
+from collections import Counter, defaultdict, deque
 from datetime import date, datetime
 
 import pandas as pd
-from sqlalchemy import bindparam, inspect, text
+from openpyxl.utils.exceptions import InvalidFileException
+from sqlalchemy import bindparam, text
 from sqlalchemy.exc import SQLAlchemyError
 
 
@@ -18,8 +22,8 @@ REQUIRED_COLUMNS = [
     "full_name",
     "designation",
     "location",
-    # "coe_lab",
-    # "manager_email",
+    "coe_lab",
+    "manager_email",
     "qualification",
     "branch",
     "total_exp_months",
@@ -31,22 +35,28 @@ OPTIONAL_COLUMNS = [
     "base_code",
 ]
 
-# manager_email may be blank for top-level designations (e.g. CEO).
+# coe_lab and manager_email headers are required, while their cell values may be blank.
 MANDATORY_CELL_COLUMNS = [
-    column for column in REQUIRED_COLUMNS if column != "manager_email"
+    column
+    for column in REQUIRED_COLUMNS
+    if column not in {"manager_email", "coe_lab"}
 ]
 
 ALLOWED_EMAIL_DOMAIN = "bridgelabz.com"
 MAX_EMAIL_LENGTH = 254
 MAX_TEXT_FIELD_LENGTH = 160
-MAX_BASE_CODE_LENGTH = 64
+MAX_BASE_CODE_LENGTH = 40
 MAX_TOTAL_EXP_MONTHS = 720  # 60 years
+MAX_FILE_SIZE_BYTES = 5 * 1024 * 1024  # 5 MB
 
 EMAIL_PATTERN = re.compile(r"[^@\s]+@[^@\s]+\.[^@\s]+")
 DATE_DMY_PATTERN = re.compile(r"^\d{2}/\d{2}/\d{4}$")
 DATE_ISO_PATTERN = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 QUERY_BATCH_SIZE = 500
+ACTIVE_STATUS = "ACTIVE"
+CEO_CODE = "CEO"
+C_LEVEL_DESIGNATIONS = {"CEO", "COO", "CTO"}
 
 
 def clean_value(value):
@@ -62,23 +72,54 @@ def clean_value(value):
 
 
 def read_employee_file(upload_file):
-    """Read the first Excel sheet or CSV file and validate headers."""
+    """Read the first Excel sheet or CSV file, enforcing size, encoding, and headers."""
     upload_file.file.seek(0)
+    raw_bytes = upload_file.file.read(MAX_FILE_SIZE_BYTES + 1)
 
-    if upload_file.filename.lower().endswith(".csv"):
-        df = pd.read_csv(
-            upload_file.file,
-            header=None,
-            dtype=object,
-            encoding="utf-8-sig",
-        )
+    if len(raw_bytes) > MAX_FILE_SIZE_BYTES:
+        raise ValueError("File size exceeds the 5 MB limit.")
+
+    if not raw_bytes:
+        raise ValueError("The uploaded file is empty.")
+
+    buffer = io.BytesIO(raw_bytes)
+    filename_lower = (upload_file.filename or "").lower()
+
+    if filename_lower.endswith(".csv"):
+        try:
+            df = pd.read_csv(
+                buffer,
+                header=None,
+                dtype=object,
+                encoding="utf-8-sig",
+                skip_blank_lines=False,
+            )
+        except UnicodeDecodeError as exc:
+            raise ValueError(
+                "The uploaded CSV file must be UTF-8 encoded."
+            ) from exc
+        except (pd.errors.EmptyDataError, pd.errors.ParserError, ValueError) as exc:
+            raise ValueError(
+                "The uploaded CSV file is unreadable or malformed."
+            ) from exc
     else:
-        df = pd.read_excel(
-            upload_file.file,
-            header=None,
-            dtype=object,
-            engine="openpyxl",
-        )
+        try:
+            df = pd.read_excel(
+                buffer,
+                header=None,
+                dtype=object,
+                engine="openpyxl",
+            )
+        except (
+            zipfile.BadZipFile,
+            InvalidFileException,
+            EOFError,
+            OSError,
+            ValueError,
+        ) as exc:
+            raise ValueError(
+                "The uploaded XLSX file is corrupted or invalid."
+            ) from exc
 
     if df.empty or df.dropna(how="all").empty:
         raise ValueError("The uploaded file is empty.")
@@ -176,76 +217,69 @@ def parse_joined_on(raw_value):
     if DATE_DMY_PATTERN.fullmatch(text_value):
         return datetime.strptime(text_value, "%d/%m/%Y").date()
 
-    # if DATE_ISO_PATTERN.fullmatch(text_value):
-    #     return datetime.strptime(text_value, "%Y-%m-%d").date()
+    if DATE_ISO_PATTERN.fullmatch(text_value):
+        return datetime.strptime(text_value, "%Y-%m-%d").date()
 
     raise ValueError
 
 
-def _first_present(columns, candidates):
-    """Return the first candidate column name present in the table."""
-    for candidate in candidates:
-        if candidate in columns:
-            return candidate
-    return None
-
-
-def get_table_schema_info(db):
-    """Inspect relevant columns on app_user and designation tables."""
-    inspector = inspect(db.get_bind())
-    app_user_cols = {
-        col["name"] for col in inspector.get_columns("app_user")
-    }
-    designation_cols = {
-        col["name"] for col in inspector.get_columns("designation")
-    }
-
-    return {
-        "has_manager_id": "manager_id" in app_user_cols,
-        "active_column": _first_present(
-            app_user_cols, ("is_active", "status")
-        ),
-        "rank_column": _first_present(
-            designation_cols,
-            ("rank", "hierarchy_level", "level", "sort_order"),
-        ),
-        "requires_manager_column": _first_present(
-            designation_cols,
-            ("requires_manager", "needs_manager", "has_manager"),
-        ),
-    }
-
-
-def _row_is_active(row, active_column):
-    """Determine whether an app_user row is active."""
-    if active_column is None:
-        return True
-
-    value = row.get(active_column)
+def _normalize_date_str(value):
+    """Normalize a date or ISO date string to YYYY-MM-DD string."""
     if value is None:
-        return True
-
-    if active_column == "status":
-        return str(value).strip().upper() == "ACTIVE"
-
-    return bool(value)
+        return None
+    if isinstance(value, (datetime, date)):
+        return value.isoformat()[:10]
+    return str(value)[:10]
 
 
-def get_users_by_emails(db, emails, schema_info):
+def _user_row_to_dict(row):
+    """Convert an app_user DB mapping row into a normalized dictionary."""
+    email_key = str(row["email"]).strip().lower()
+    status = str(row["status"]).strip().upper()
+    return {
+        "id": row["id"],
+        "email": email_key,
+        "full_name": row["full_name"],
+        "designation_code": row["designation_code"],
+        "location_id": row["location_id"],
+        "coe_lab_id": row["coe_lab_id"],
+        "base_code": row["base_code"],
+        "manager_id": row["manager_id"],
+        "qualification": row["qualification"],
+        "branch": row["branch"],
+        "total_exp_months": (
+            int(row["total_exp_months"])
+            if row["total_exp_months"] is not None
+            else None
+        ),
+        "joined_on": _normalize_date_str(row["joined_on"]),
+        "status": status,
+        "is_active": status == ACTIVE_STATUS,
+    }
+
+
+def get_users_by_emails(db, emails):
     """Fetch existing app_user records matching lower-cased emails."""
     users = {}
     if not emails:
         return users
 
-    select_cols = ["id", "email", "designation_code"]
-    if schema_info["has_manager_id"]:
-        select_cols.append("manager_id")
-    if schema_info["active_column"]:
-        select_cols.append(schema_info["active_column"])
-
     email_list = list(emails)
-    query = text(f"""
-        SELECT {', '.join(select_cols)}
+    query = text("""
+        SELECT
+            id,
+            email,
+            full_name,
+            designation_code,
+            location_id,
+            coe_lab_id,
+            base_code,
+            manager_id,
+            qualification,
+            branch,
+            total_exp_months,
+            joined_on,
+            status
         FROM app_user
         WHERE email IN :emails
     """).bindparams(bindparam("emails", expanding=True))
@@ -254,37 +288,34 @@ def get_users_by_emails(db, emails, schema_info):
         batch = email_list[start:start + QUERY_BATCH_SIZE]
         rows = db.execute(query, {"emails": batch}).mappings().all()
         for row in rows:
-            email_key = str(row["email"]).strip().lower()
-            users[email_key] = {
-                "id": row["id"],
-                "email": email_key,
-                "designation_code": row["designation_code"],
-                "manager_id": (
-                    row["manager_id"] if schema_info["has_manager_id"] else None
-                ),
-                "is_active": _row_is_active(
-                    row, schema_info["active_column"]
-                ),
-            }
+            user = _user_row_to_dict(row)
+            users[user["email"]] = user
 
     return users
 
 
-def get_users_by_ids(db, user_ids, schema_info):
+def get_users_by_ids(db, user_ids):
     """Fetch existing app_user records by primary key id."""
     users = {}
     if not user_ids:
         return users
 
-    select_cols = ["id", "email", "designation_code"]
-    if schema_info["has_manager_id"]:
-        select_cols.append("manager_id")
-    if schema_info["active_column"]:
-        select_cols.append(schema_info["active_column"])
-
     id_list = list(user_ids)
-    query = text(f"""
-        SELECT {', '.join(select_cols)}
+    query = text("""
+        SELECT
+            id,
+            email,
+            full_name,
+            designation_code,
+            location_id,
+            coe_lab_id,
+            base_code,
+            manager_id,
+            qualification,
+            branch,
+            total_exp_months,
+            joined_on,
+            status
         FROM app_user
         WHERE id IN :ids
     """).bindparams(bindparam("ids", expanding=True))
@@ -293,53 +324,46 @@ def get_users_by_ids(db, user_ids, schema_info):
         batch = id_list[start:start + QUERY_BATCH_SIZE]
         rows = db.execute(query, {"ids": batch}).mappings().all()
         for row in rows:
-            users[row["id"]] = {
-                "id": row["id"],
-                "email": str(row["email"]).strip().lower(),
-                "designation_code": row["designation_code"],
-                "manager_id": (
-                    row["manager_id"] if schema_info["has_manager_id"] else None
-                ),
-                "is_active": _row_is_active(
-                    row, schema_info["active_column"]
-                ),
-            }
+            user = _user_row_to_dict(row)
+            users[user["id"]] = user
 
     return users
 
 
-def _parse_requires_manager(row, req_col):
-    """Infer whether a designation requires a manager."""
-    if req_col is not None and row.get(req_col) is not None:
-        return bool(row[req_col])
+def get_active_direct_reports(db, manager_ids):
+    """Fetch active direct reports for the given manager IDs."""
+    reports_by_manager = defaultdict(list)
+    if not manager_ids:
+        return reports_by_manager
 
-    code = str(row["code"]).strip().upper()
-    name = str(row["name"]).strip().upper()
-    return code != "CEO" and name != "CEO"
+    id_list = list(manager_ids)
+    query = text("""
+        SELECT id, email, designation_code, manager_id, status
+        FROM app_user
+        WHERE manager_id IN :manager_ids
+          AND status = :active_status
+    """).bindparams(bindparam("manager_ids", expanding=True))
+
+    for start in range(0, len(id_list), QUERY_BATCH_SIZE):
+        batch = id_list[start:start + QUERY_BATCH_SIZE]
+        rows = db.execute(
+            query,
+            {"manager_ids": batch, "active_status": ACTIVE_STATUS},
+        ).mappings().all()
+        for row in rows:
+            reports_by_manager[row["manager_id"]].append({
+                "id": row["id"],
+                "email": str(row["email"]).strip().lower(),
+                "designation_code": row["designation_code"],
+            })
+
+    return reports_by_manager
 
 
-def _infer_rank_direction(designations_by_code):
-    """Return True if smaller numeric rank means higher authority (e.g. CEO=1)."""
-    ranked = [
-        info for info in designations_by_code.values()
-        if info["rank"] is not None
-    ]
-    if len(ranked) < 2:
-        return True
-
-    top_levels = [info["rank"] for info in ranked if not info["requires_manager"]]
-    other_levels = [info["rank"] for info in ranked if info["requires_manager"]]
-
-    if top_levels and other_levels:
-        return min(top_levels) < max(other_levels)
-
-    return True
-
-
-def get_reference_data(db, schema_info):
+def get_reference_data(db):
     """Load designation, location, and CoE lab reference data once."""
     designation_rows = db.execute(text("""
-        SELECT *
+        SELECT code, name, nrank
         FROM designation
     """)).mappings().all()
 
@@ -353,30 +377,24 @@ def get_reference_data(db, schema_info):
         FROM coe_lab
     """)).mappings().all()
 
-    rank_col = schema_info["rank_column"]
-    req_col = schema_info["requires_manager_column"]
-
     designations_by_name = {}
     designations_by_code_lookup = {}
     designations_by_code = {}
 
     for row in designation_rows:
-        code = row["code"]
-        name = row["name"]
-        rank_val = row.get(rank_col) if rank_col else None
-        requires_mgr = _parse_requires_manager(row, req_col)
+        code = str(row["code"]).strip()
+        name = str(row["name"]).strip()
+        nrank = int(str(row["nrank"]).strip())
 
         info = {
             "code": code,
             "name": name,
-            "rank": float(rank_val) if rank_val is not None else None,
-            "requires_manager": requires_mgr,
+            "nrank": nrank,
+            "requires_manager": code.upper() != CEO_CODE,
         }
         designations_by_code[code] = info
-        designations_by_name[str(name).strip().lower()] = code
-        designations_by_code_lookup[str(code).strip().lower()] = code
-
-    higher_rank_is_lower_number = _infer_rank_direction(designations_by_code)
+        designations_by_name[name.lower()] = code
+        designations_by_code_lookup[code.lower()] = code
 
     locations_by_name = {}
     locations_by_code = {}
@@ -399,23 +417,11 @@ def get_reference_data(db, schema_info):
         "designations_by_name": designations_by_name,
         "designations_by_code_lookup": designations_by_code_lookup,
         "designations_by_code": designations_by_code,
-        "higher_rank_is_lower_number": higher_rank_is_lower_number,
         "locations_by_name": locations_by_name,
         "locations_by_code": locations_by_code,
         "coe_labs_by_code": coe_labs_by_code,
         "coe_labs_by_name": coe_labs_by_name,
     }
-
-
-def _is_ranked_higher(manager_rank, employee_rank, higher_rank_is_lower_number):
-    """Return True if manager_rank represents strictly higher authority."""
-    if manager_rank is None or employee_rank is None:
-        return True
-
-    if higher_rank_is_lower_number:
-        return manager_rank < employee_rank
-
-    return manager_rank > employee_rank
 
 
 def validate_employee(employee, refs, has_base_code_col):
@@ -452,7 +458,7 @@ def validate_employee(employee, refs, has_base_code_col):
 
     base_code = None
     if has_base_code_col and employee.get("base_code") is not None:
-        base_code = str(employee["base_code"]).strip()
+        base_code = str(employee["base_code"]).strip().upper()
         if len(base_code) > MAX_BASE_CODE_LENGTH:
             errors.append(
                 f"base_code must be at most {MAX_BASE_CODE_LENGTH} characters"
@@ -474,13 +480,17 @@ def validate_employee(employee, refs, has_base_code_col):
     if not location:
         errors.append(f"Unknown location: {employee['location']}")
 
-    # coe_lab_key = str(employee["coe_lab"]).strip().lower()
-    # coe_lab = (
-    #     refs["coe_labs_by_code"].get(coe_lab_key)
-    #     or refs["coe_labs_by_name"].get(coe_lab_key)
-    # )
-    # if not coe_lab:
-    #     errors.append(f"Unknown CoE lab: {employee['coe_lab']}")
+    coe_lab_id = None
+    if employee.get("coe_lab") is not None:
+        coe_lab_key = str(employee["coe_lab"]).strip().lower()
+        coe_lab = (
+            refs["coe_labs_by_code"].get(coe_lab_key)
+            or refs["coe_labs_by_name"].get(coe_lab_key)
+        )
+        if not coe_lab:
+            errors.append(f"Unknown CoE lab: {employee['coe_lab']}")
+        else:
+            coe_lab_id = coe_lab["id"]
 
     try:
         total_exp_months = parse_total_exp_months(employee["total_exp_months"])
@@ -494,7 +504,7 @@ def validate_employee(employee, refs, has_base_code_col):
         joined_on = parse_joined_on(employee["joined_on"])
     except (TypeError, ValueError):
         errors.append(
-            "joined_on must be a valid date in DD/MM/YYYY format"
+            "joined_on must be a valid date in DD/MM/YYYY or YYYY-MM-DD format"
         )
         joined_on = None
 
@@ -515,7 +525,7 @@ def validate_employee(employee, refs, has_base_code_col):
         "full_name": full_name,
         "designation_code": designation_code,
         "location_id": location["id"],
-        "coe_lab_id": coe_lab["id"],
+        "coe_lab_id": coe_lab_id,
         "qualification": qualification,
         "branch": branch,
         "total_exp_months": total_exp_months,
@@ -528,14 +538,11 @@ def validate_employee(employee, refs, has_base_code_col):
     return [], resolved_data
 
 
-def _load_db_ancestor_chains(db, seed_user_ids, db_users_by_id, schema_info):
+def _load_db_ancestor_chains(db, seed_user_ids, db_users_by_id):
     """Load DB ancestors along manager_id chains to support cycle detection."""
-    if not schema_info["has_manager_id"]:
-        return
-
     frontier = {uid for uid in seed_user_ids if uid and uid not in db_users_by_id}
     while frontier:
-        fetched = get_users_by_ids(db, frontier, schema_info)
+        fetched = get_users_by_ids(db, frontier)
         db_users_by_id.update(fetched)
         next_frontier = set()
         for user in fetched.values():
@@ -545,16 +552,9 @@ def _load_db_ancestor_chains(db, seed_user_ids, db_users_by_id, schema_info):
         frontier = next_frontier
 
 
-def resolve_and_validate_managers(
-    db,
-    candidates,
-    existing_users_by_email,
-    refs,
-    schema_info,
-):
-    """Second pass: resolve manager_email and enforce active, rank, and loop rules."""
+def resolve_and_validate_managers(db, candidates, existing_users_by_email, refs):
+    """Second pass: resolve managers, check nrank/status/demotions, and reject loops."""
     designations_by_code = refs["designations_by_code"]
-    higher_rank_is_lower_number = refs["higher_rank_is_lower_number"]
 
     # Fetch any managers who exist in app_user but were not part of the sheet.
     manager_emails = {
@@ -565,8 +565,16 @@ def resolve_and_validate_managers(
     missing_mgr_emails = manager_emails - set(existing_users_by_email.keys())
     if missing_mgr_emails:
         existing_users_by_email.update(
-            get_users_by_emails(db, missing_mgr_emails, schema_info)
+            get_users_by_emails(db, missing_mgr_emails)
         )
+
+    # Fetch active direct reports for updated existing users (for demotion checks).
+    updated_user_ids = {
+        existing_users_by_email[c["email"]]["id"]
+        for c in candidates
+        if c["action"] == "update"
+    }
+    reports_by_manager_id = get_active_direct_reports(db, updated_user_ids)
 
     candidates_by_email = {c["email"]: c for c in candidates}
     rejected_by_email = {}
@@ -575,7 +583,7 @@ def resolve_and_validate_managers(
         candidates_by_email.pop(email, None)
         rejected_by_email[email] = [reason]
 
-    # Iteratively validate direct manager rules until fixed point.
+    # Iteratively validate direct manager rules & demotion constraints until fixed point.
     changed = True
     while changed:
         changed = False
@@ -592,6 +600,40 @@ def resolve_and_validate_managers(
                 )
                 changed = True
                 continue
+
+            # If an existing person's designation changes, check against their active reports
+            # using the reports' post-sheet designations and manager assignments.
+            if cand["action"] == "update":
+                existing_user = existing_users_by_email[email]
+                if data["designation_code"] != existing_user["designation_code"]:
+                    active_reports = reports_by_manager_id.get(
+                        existing_user["id"], []
+                    )
+                    demotion_error = None
+                    for report in active_reports:
+                        report_email = report["email"]
+                        if report_email in candidates_by_email:
+                            report_cand = candidates_by_email[report_email]
+                            if not report_cand["is_active"]:
+                                continue
+                            if report_cand["data"]["manager_email"] != email:
+                                continue
+                            report_desig_code = report_cand["data"]["designation_code"]
+                        else:
+                            report_desig_code = report["designation_code"]
+
+                        report_desig = designations_by_code[report_desig_code]
+                        if desig["nrank"] <= report_desig["nrank"]:
+                            demotion_error = (
+                                f"Cannot change designation to {desig['name']}: "
+                                f"active report ranks equal or higher ({report_desig['name']})"
+                            )
+                            break
+
+                    if demotion_error:
+                        reject_candidate(email, demotion_error)
+                        changed = True
+                        continue
 
             if not mgr_email:
                 continue
@@ -614,15 +656,11 @@ def resolve_and_validate_managers(
                 changed = True
                 continue
 
-            mgr_desig = designations_by_code.get(mgr_desig_code)
-            if mgr_desig and not _is_ranked_higher(
-                mgr_desig["rank"],
-                desig["rank"],
-                higher_rank_is_lower_number,
-            ):
+            mgr_desig = designations_by_code[mgr_desig_code]
+            if mgr_desig["nrank"] <= desig["nrank"]:
                 reject_candidate(
                     email,
-                    f"Manager {mgr_email} ({mgr_desig['name']}) must be ranked higher than {desig['name']}",
+                    f"Manager {mgr_email} ({mgr_desig['name']}) must have a higher rank than {desig['name']}",
                 )
                 changed = True
 
@@ -635,7 +673,7 @@ def resolve_and_validate_managers(
         for user in existing_users_by_email.values()
         if user.get("manager_id")
     }
-    _load_db_ancestor_chains(db, seed_ids, db_users_by_id, schema_info)
+    _load_db_ancestor_chains(db, seed_ids, db_users_by_id)
 
     for start_email in list(candidates_by_email.keys()):
         if start_email not in candidates_by_email:
@@ -662,7 +700,10 @@ def resolve_and_validate_managers(
                             cyc_email,
                             f"Reporting loop detected involving {cyc_email}",
                         )
-                if not (cycle_emails & set(candidates_by_email)) and start_email in candidates_by_email:
+                if (
+                    not (cycle_emails & set(candidates_by_email))
+                    and start_email in candidates_by_email
+                ):
                     reject_candidate(
                         start_email,
                         f"Reporting loop detected in management chain for {start_email}",
@@ -712,38 +753,64 @@ def resolve_and_validate_managers(
     return remaining, rejected_by_email
 
 
-def _execute_batch_with_fallback(db, query, rows, row_key_fn):
-    """Execute a statement in batch, falling back to per-row savepoints on DB errors."""
-    if not rows:
-        return set(), {}
+def _topological_sort_candidates(candidates):
+    """Order DAG candidates so managers are persisted before their reports."""
+    by_email = {c["email"]: c for c in candidates}
+    children = defaultdict(list)
+    in_degree = {c["email"]: 0 for c in candidates}
 
-    try:
-        with db.begin_nested():
-            db.execute(query, rows)
-        return {row_key_fn(row) for row in rows}, {}
+    for cand in candidates:
+        mgr_email = cand["data"]["manager_email"]
+        if mgr_email and mgr_email in by_email:
+            children[mgr_email].append(cand["email"])
+            in_degree[cand["email"]] += 1
 
-    except SQLAlchemyError as error:
-        logger.warning("Batch database operation failed; retrying records individually")
-        
-    # except SQLAlchemyError:
-    #     logger.warning("Database rejected an individual employee record")
-    #     rejected[key] = ["Database rejected this record."]
+    queue = deque(
+        cand["email"] for cand in candidates if in_degree[cand["email"]] == 0
+    )
+    ordered = []
 
-    succeeded = set()
-    rejected = {}
+    while queue:
+        email = queue.popleft()
+        ordered.append(by_email[email])
+        for child_email in children[email]:
+            in_degree[child_email] -= 1
+            if in_degree[child_email] == 0:
+                queue.append(child_email)
 
-    for row in rows:
-        key = row_key_fn(row)
-        try:
-            with db.begin_nested():
-                db.execute(query, row)
-            succeeded.add(key)
+    return ordered
 
-        except SQLAlchemyError as error:
-            logger.warning("Database rejected record %s: %s", key, error)
-            rejected[key] = ["Database rejected this record."]
 
-    return succeeded, rejected
+def _audit_snapshot(
+    *,
+    email,
+    full_name,
+    designation_code,
+    location_id,
+    coe_lab_id,
+    base_code,
+    manager_id,
+    qualification,
+    branch,
+    total_exp_months,
+    joined_on,
+    status,
+):
+    """Build a camelCase audit snapshot matching the People API fields."""
+    return {
+        "email": email,
+        "fullName": full_name,
+        "designationCode": designation_code,
+        "locationId": location_id,
+        "coeLabId": coe_lab_id,
+        "baseCode": base_code,
+        "managerId": manager_id,
+        "qualification": qualification,
+        "branch": branch,
+        "totalExpMonths": total_exp_months,
+        "joinedOn": _normalize_date_str(joined_on),
+        "status": status,
+    }
 
 
 def persist_employees(
@@ -751,50 +818,22 @@ def persist_employees(
     valid_candidates,
     existing_users_by_email,
     has_base_code_col,
-    schema_info,
+    actor_id,
+    request_id,
+    ip_address,
 ):
-    """Persist new/updated employees (Pass 1) and resolve manager_id links (Pass 2)."""
-    insert_records = []
-    update_records = []
-    candidate_by_email = {c["email"]: c for c in valid_candidates}
+    """Persist each employee, manager_id, and audit_log inside one savepoint per row."""
+    ordered_candidates = _topological_sort_candidates(valid_candidates)
 
-    for cand in valid_candidates:
-        data = cand["data"]
-        email = cand["email"]
+    ids_by_email = {
+        email: info["id"] for email, info in existing_users_by_email.items()
+    }
+    created_emails = set()
+    updated_emails = set()
+    unchanged_emails = set()
+    rejections = {}
 
-        if cand["action"] == "update":
-            row = {
-                "id": existing_users_by_email[email]["id"],
-                "email": email,
-                "full_name": data["full_name"],
-                "designation_code": data["designation_code"],
-                "location_id": data["location_id"],
-                "coe_lab_id": data["coe_lab_id"],
-                "qualification": data["qualification"],
-                "branch": data["branch"],
-                "total_exp_months": data["total_exp_months"],
-                "joined_on": data["joined_on"],
-            }
-            if has_base_code_col:
-                row["base_code"] = data["base_code"]
-            update_records.append(row)
-        else:
-            row = {
-                "id": str(uuid.uuid4()),
-                "email": email,
-                "full_name": data["full_name"],
-                "designation_code": data["designation_code"],
-                "location_id": data["location_id"],
-                "coe_lab_id": data["coe_lab_id"],
-                "base_code": data.get("base_code") if has_base_code_col else None,
-                "qualification": data["qualification"],
-                "branch": data["branch"],
-                "total_exp_months": data["total_exp_months"],
-                "joined_on": data["joined_on"],
-            }
-            insert_records.append(row)
-
-    insert_query = text("""
+    insert_user_query = text("""
         INSERT INTO app_user (
             id,
             email,
@@ -803,10 +842,12 @@ def persist_employees(
             location_id,
             coe_lab_id,
             base_code,
+            manager_id,
             qualification,
             branch,
             total_exp_months,
-            joined_on
+            joined_on,
+            status
         )
         VALUES (
             :id,
@@ -816,21 +857,24 @@ def persist_employees(
             :location_id,
             :coe_lab_id,
             :base_code,
+            :manager_id,
             :qualification,
             :branch,
             :total_exp_months,
-            :joined_on
+            :joined_on,
+            :status
         )
     """)
 
     base_code_set = ",\n            base_code = :base_code" if has_base_code_col else ""
-    update_query = text(f"""
+    update_user_query = text(f"""
         UPDATE app_user
         SET
             full_name = :full_name,
             designation_code = :designation_code,
             location_id = :location_id,
             coe_lab_id = :coe_lab_id{base_code_set},
+            manager_id = :manager_id,
             qualification = :qualification,
             branch = :branch,
             total_exp_months = :total_exp_months,
@@ -838,93 +882,371 @@ def persist_employees(
         WHERE id = :id
     """)
 
-    inserted_emails, insert_rejections = _execute_batch_with_fallback(
-        db, insert_query, insert_records, lambda r: r["email"]
-    )
-    updated_emails, update_rejections = _execute_batch_with_fallback(
-        db, update_query, update_records, lambda r: r["email"]
-    )
+    insert_audit_query = text("""
+        INSERT INTO audit_log (
+            actor_id,
+            action,
+            entity_type,
+            entity_id,
+            subject_user_id,
+            summary,
+            before_data,
+            after_data,
+            request_id,
+            ip_address
+        )
+        VALUES (
+            :actor_id,
+            :action,
+            :entity_type,
+            :entity_id,
+            :subject_user_id,
+            :summary,
+            :before_data,
+            :after_data,
+            :request_id,
+            :ip_address
+        )
+    """)
 
-    rejections = {}
-    rejections.update(insert_rejections)
-    rejections.update(update_rejections)
+    for cand in ordered_candidates:
+        email = cand["email"]
+        data = cand["data"]
+        mgr_email = data["manager_email"]
 
-    ids_by_email = {
-        email: info["id"] for email, info in existing_users_by_email.items()
-    }
-    for row in insert_records:
-        if row["email"] in inserted_emails:
-            ids_by_email[row["email"]] = row["id"]
+        if mgr_email is not None and mgr_email not in ids_by_email:
+            rejections[email] = [f"Manager could not be persisted: {mgr_email}"]
+            continue
 
-    # Pass 2: assign manager_id now that all Pass 1 rows exist in app_user.
-    if schema_info["has_manager_id"]:
-        persisted_emails = inserted_emails | updated_emails
+        manager_id = ids_by_email[mgr_email] if mgr_email else None
 
-        # Prune rows whose newly-created manager failed Pass 1 DB persistence.
-        pruned = True
-        while pruned:
-            pruned = False
-            for email in list(persisted_emails):
-                cand = candidate_by_email[email]
-                mgr_email = cand["data"]["manager_email"]
-                if mgr_email is not None and mgr_email not in ids_by_email:
-                    rejections[email] = [
-                        f"Manager could not be persisted: {mgr_email}"
-                    ]
-                    persisted_emails.discard(email)
-                    removed_id = ids_by_email.pop(email, None)
-                    if email in inserted_emails:
-                        inserted_emails.discard(email)
-                        if removed_id is not None:
-                            with db.begin_nested():
-                                db.execute(
-                                    text("DELETE FROM app_user WHERE id = :id"),
-                                    {"id": removed_id},
-                                )
-                    else:
-                        updated_emails.discard(email)
-                    pruned = True
+        if cand["action"] == "update":
+            existing = existing_users_by_email[email]
+            user_id = existing["id"]
+            effective_base_code = (
+                data["base_code"] if has_base_code_col else existing["base_code"]
+            )
+            before_snapshot = _audit_snapshot(
+                email=existing["email"],
+                full_name=existing["full_name"],
+                designation_code=existing["designation_code"],
+                location_id=existing["location_id"],
+                coe_lab_id=existing["coe_lab_id"],
+                base_code=existing["base_code"],
+                manager_id=existing["manager_id"],
+                qualification=existing["qualification"],
+                branch=existing["branch"],
+                total_exp_months=existing["total_exp_months"],
+                joined_on=existing["joined_on"],
+                status=existing["status"],
+            )
+            after_snapshot = _audit_snapshot(
+                email=email,
+                full_name=data["full_name"],
+                designation_code=data["designation_code"],
+                location_id=data["location_id"],
+                coe_lab_id=data["coe_lab_id"],
+                base_code=effective_base_code,
+                manager_id=manager_id,
+                qualification=data["qualification"],
+                branch=data["branch"],
+                total_exp_months=data["total_exp_months"],
+                joined_on=data["joined_on"],
+                status=existing["status"],
+            )
 
-        manager_updates = [
-            {
-                "email": email,
-                "id": ids_by_email[email],
-                "manager_id": (
-                    ids_by_email[candidate_by_email[email]["data"]["manager_email"]]
-                    if candidate_by_email[email]["data"]["manager_email"]
-                    else None
-                ),
+            if before_snapshot == after_snapshot:
+                unchanged_emails.add(email)
+                continue
+
+            params = {
+                "id": user_id,
+                "full_name": data["full_name"],
+                "designation_code": data["designation_code"],
+                "location_id": data["location_id"],
+                "coe_lab_id": data["coe_lab_id"],
+                "manager_id": manager_id,
+                "qualification": data["qualification"],
+                "branch": data["branch"],
+                "total_exp_months": data["total_exp_months"],
+                "joined_on": data["joined_on"],
             }
-            for email in persisted_emails
-        ]
+            if has_base_code_col:
+                params["base_code"] = data["base_code"]
 
-        manager_query = text("""
-            UPDATE app_user
-            SET manager_id = :manager_id
+            audit_params = {
+                "actor_id": actor_id,
+                "action": "UPDATE",
+                "entity_type": "app_user",
+                "entity_id": user_id,
+                "subject_user_id": user_id,
+                "summary": "Updated user via team sheet import",
+                "before_data": json.dumps(before_snapshot),
+                "after_data": json.dumps(after_snapshot),
+                "request_id": request_id,
+                "ip_address": ip_address,
+            }
+
+            try:
+                with db.begin_nested():
+                    db.execute(update_user_query, params)
+                    db.execute(insert_audit_query, audit_params)
+                updated_emails.add(email)
+            except SQLAlchemyError as error:
+                logger.warning(
+                    "Database rejected row %d (%s)",
+                    cand["row"],
+                    type(error).__name__,
+                )
+                if data["designation_code"] != existing["designation_code"]:
+                    ids_by_email.pop(email, None)
+                rejections[email] = ["Database rejected this record."]
+        else:
+            user_id = str(uuid.uuid4())
+            effective_base_code = data.get("base_code") if has_base_code_col else None
+            after_snapshot = _audit_snapshot(
+                email=email,
+                full_name=data["full_name"],
+                designation_code=data["designation_code"],
+                location_id=data["location_id"],
+                coe_lab_id=data["coe_lab_id"],
+                base_code=effective_base_code,
+                manager_id=manager_id,
+                qualification=data["qualification"],
+                branch=data["branch"],
+                total_exp_months=data["total_exp_months"],
+                joined_on=data["joined_on"],
+                status=ACTIVE_STATUS,
+            )
+
+            params = {
+                "id": user_id,
+                "email": email,
+                "full_name": data["full_name"],
+                "designation_code": data["designation_code"],
+                "location_id": data["location_id"],
+                "coe_lab_id": data["coe_lab_id"],
+                "base_code": effective_base_code,
+                "manager_id": manager_id,
+                "qualification": data["qualification"],
+                "branch": data["branch"],
+                "total_exp_months": data["total_exp_months"],
+                "joined_on": data["joined_on"],
+                "status": ACTIVE_STATUS,
+            }
+
+            audit_params = {
+                "actor_id": actor_id,
+                "action": "CREATE",
+                "entity_type": "app_user",
+                "entity_id": user_id,
+                "subject_user_id": user_id,
+                "summary": "Created user via team sheet import",
+                "before_data": None,
+                "after_data": json.dumps(after_snapshot),
+                "request_id": request_id,
+                "ip_address": ip_address,
+            }
+
+            try:
+                with db.begin_nested():
+                    db.execute(insert_user_query, params)
+                    db.execute(insert_audit_query, audit_params)
+                ids_by_email[email] = user_id
+                created_emails.add(email)
+            except SQLAlchemyError as error:
+                logger.warning(
+                    "Database rejected row %d (%s)",
+                    cand["row"],
+                    type(error).__name__,
+                )
+                rejections[email] = ["Database rejected this record."]
+
+    return created_emails, updated_emails, unchanged_emails, rejections
+
+
+def _save_import_job(
+    db,
+    *,
+    job_id,
+    file_name,
+    uploaded_by,
+    rows_read,
+    rows_created,
+    rows_updated,
+    rows_rejected,
+    rejected_records,
+):
+    """Persist one import_job summary row for the upload."""
+    errors_payload = [
+        {
+            "row": item["row"],
+            "email": item["email"],
+            "messages": item["message"],
+        }
+        for item in rejected_records
+    ]
+
+    db.execute(
+        text("""
+            INSERT INTO import_job (
+                id,
+                file_name,
+                uploaded_by,
+                rows_read,
+                rows_created,
+                rows_updated,
+                rows_rejected,
+                errors
+            )
+            VALUES (
+                :id,
+                :file_name,
+                :uploaded_by,
+                :rows_read,
+                :rows_created,
+                :rows_updated,
+                :rows_rejected,
+                :errors
+            )
+        """),
+        {
+            "id": job_id,
+            "file_name": (file_name or "upload")[:255],
+            "uploaded_by": uploaded_by,
+            "rows_read": rows_read,
+            "rows_created": rows_created,
+            "rows_updated": rows_updated,
+            "rows_rejected": rows_rejected,
+            "errors": json.dumps(errors_payload),
+        },
+    )
+
+
+def get_import_job(db, import_id):
+    """Fetch an import_job record by ID, or return None if not found."""
+    row = db.execute(
+        text("""
+            SELECT
+                id,
+                file_name,
+                uploaded_by,
+                rows_read,
+                rows_created,
+                rows_updated,
+                rows_rejected,
+                errors,
+                created_at
+            FROM import_job
             WHERE id = :id
-        """)
-        mgr_ok, mgr_rejections = _execute_batch_with_fallback(
-            db, manager_query, manager_updates, lambda r: r["email"]
+        """),
+        {"id": import_id},
+    ).mappings().first()
+
+    if not row:
+        return None
+
+    errors = row["errors"]
+    if isinstance(errors, str):
+        errors = json.loads(errors)
+
+    created_at = row["created_at"]
+    if isinstance(created_at, datetime):
+        created_at = created_at.isoformat()
+
+    return {
+        "id": row["id"],
+        "file_name": row["file_name"],
+        "uploaded_by": row["uploaded_by"],
+        "rows_read": row["rows_read"],
+        "rows_created": row["rows_created"],
+        "rows_updated": row["rows_updated"],
+        "rows_rejected": row["rows_rejected"],
+        "errors": errors or [],
+        "created_at": created_at,
+    }
+
+
+def _validate_actor_row_permissions(actor, resolved_data, existing_user, refs):
+    """Enforce uploader rank and location/CoE lab scope for non-CEO managers."""
+    if not actor:
+        return []
+
+    actor_code = str(actor.get("designation_code") or "").strip().upper()
+    if actor_code == CEO_CODE:
+        return []
+
+    designations_by_code = refs["designations_by_code"]
+    actor_rank = actor.get("designation_rank")
+    if actor_rank is None:
+        actor_desig = designations_by_code.get(actor_code)
+        actor_rank = actor_desig["nrank"] if actor_desig else None
+
+    if actor_rank is None:
+        return ["Unable to verify uploader rank."]
+
+    errors = []
+    target_code = resolved_data["designation_code"]
+    target_desig = designations_by_code[target_code]
+
+    if target_code.upper() in C_LEVEL_DESIGNATIONS:
+        errors.append("Only the CEO can import or update C-level designations")
+    elif target_desig["nrank"] >= actor_rank:
+        errors.append(
+            "You cannot assign a designation equal to or higher than your own rank"
         )
 
-        for email, reason in mgr_rejections.items():
-            rejections[email] = reason
-            if email in inserted_emails:
-                inserted_emails.discard(email)
-                with db.begin_nested():
-                    db.execute(
-                        text("DELETE FROM app_user WHERE id = :id"),
-                        {"id": ids_by_email[email]},
-                    )
-            else:
-                updated_emails.discard(email)
+    if existing_user:
+        if existing_user["id"] == actor.get("id"):
+            errors.append("You cannot modify your own account via bulk import")
 
-    db.commit()
-    return inserted_emails, updated_emails, rejections
+        existing_code = str(existing_user["designation_code"]).strip().upper()
+        existing_desig = designations_by_code.get(existing_code)
+        if existing_code in C_LEVEL_DESIGNATIONS or (
+            existing_desig and existing_desig["nrank"] >= actor_rank
+        ):
+            errors.append(
+                "You cannot modify an employee ranked equal to or higher than your own rank"
+            )
+
+    scope = actor.get("scope") or {}
+    scoped_location_id = scope.get("location_id")
+    if scoped_location_id is not None:
+        if resolved_data["location_id"] != scoped_location_id:
+            errors.append("Employee location is outside your permitted scope")
+        elif (
+            existing_user
+            and existing_user.get("location_id") is not None
+            and existing_user["location_id"] != scoped_location_id
+        ):
+            errors.append("Existing employee is outside your location scope")
+
+    scoped_coe_lab_id = scope.get("coe_lab_id")
+    if scoped_coe_lab_id is not None:
+        if resolved_data["coe_lab_id"] != scoped_coe_lab_id:
+            errors.append(
+                "Employee CoE lab must match your permitted CoE lab scope"
+            )
+        elif (
+            existing_user
+            and existing_user.get("coe_lab_id") is not None
+            and existing_user["coe_lab_id"] != scoped_coe_lab_id
+        ):
+            errors.append("Existing employee is outside your CoE lab scope")
+
+    return errors
 
 
-def process_employee_file(upload_file, db):
-    """Validate the uploaded file, resolve references and managers, and upsert employees."""
+def process_employee_file(
+    upload_file,
+    db,
+    *,
+    actor_id,
+    request_id,
+    ip_address,
+    actor=None,
+):
+    """Validate the uploaded file, resolve references and managers, audit, and record import_job."""
     df, present_optional_columns = read_employee_file(upload_file)
     has_base_code_col = "base_code" in present_optional_columns
     all_columns = REQUIRED_COLUMNS + present_optional_columns
@@ -956,9 +1278,8 @@ def process_employee_file(upload_file, db):
     }
 
     uploaded_emails = set(email_counts.keys())
-    schema_info = get_table_schema_info(db)
-    existing_users = get_users_by_emails(db, uploaded_emails, schema_info)
-    refs = get_reference_data(db, schema_info)
+    existing_users = get_users_by_emails(db, uploaded_emails)
+    refs = get_reference_data(db)
 
     pass1_valid = []
     results = []
@@ -981,6 +1302,16 @@ def process_employee_file(upload_file, db):
         )
         errors.extend(validation_errors)
 
+        if not errors:
+            existing_user = existing_users.get(email)
+            errors.extend(
+                _validate_actor_row_permissions(
+                    actor, resolved_data, existing_user, refs
+                )
+            )
+        else:
+            existing_user = existing_users.get(email)
+
         if errors:
             results.append({
                 "row": row_number,
@@ -990,7 +1321,6 @@ def process_employee_file(upload_file, db):
             })
             continue
 
-        existing_user = existing_users.get(email)
         pass1_valid.append({
             "row": row_number,
             "email": email,
@@ -1000,7 +1330,7 @@ def process_employee_file(upload_file, db):
         })
 
     final_valid, pass2_rejections = resolve_and_validate_managers(
-        db, pass1_valid, existing_users, refs, schema_info
+        db, pass1_valid, existing_users, refs
     )
 
     for cand in pass1_valid:
@@ -1012,18 +1342,27 @@ def process_employee_file(upload_file, db):
                 "message": pass2_rejections[cand["email"]],
             })
 
-    inserted_emails = set()
+    created_emails = set()
     updated_emails = set()
+    unchanged_emails = set()
     db_rejections = {}
 
     if final_valid:
-        inserted_emails, updated_emails, db_rejections = persist_employees(
-            db, final_valid, existing_users, has_base_code_col, schema_info
+        created_emails, updated_emails, unchanged_emails, db_rejections = (
+            persist_employees(
+                db,
+                final_valid,
+                existing_users,
+                has_base_code_col,
+                actor_id,
+                request_id,
+                ip_address,
+            )
         )
 
     for cand in final_valid:
         email = cand["email"]
-        if email in inserted_emails:
+        if email in created_emails:
             results.append({
                 "row": cand["row"],
                 "email": email,
@@ -1037,6 +1376,13 @@ def process_employee_file(upload_file, db):
                 "status": "updated",
                 "message": "Employee updated successfully",
             })
+        elif email in unchanged_emails:
+            results.append({
+                "row": cand["row"],
+                "email": email,
+                "status": "unchanged",
+                "message": "No changes detected",
+            })
         else:
             results.append({
                 "row": cand["row"],
@@ -1049,15 +1395,38 @@ def process_employee_file(upload_file, db):
 
     results.sort(key=lambda item: item["row"])
 
-    created_count = sum(1 for item in results if item["status"] == "created")
-    updated_count = sum(1 for item in results if item["status"] == "updated")
-    rejected_count = sum(1 for item in results if item["status"] == "rejected")
+    rows_created = sum(1 for item in results if item["status"] == "created")
+    rows_updated = sum(1 for item in results if item["status"] == "updated")
+    rejected_records = [item for item in results if item["status"] == "rejected"]
+    rows_rejected = len(rejected_records)
+    rows_read = len(employees)
+
+    job_id = str(uuid.uuid4())
+    _save_import_job(
+        db,
+        job_id=job_id,
+        file_name=upload_file.filename,
+        uploaded_by=actor_id,
+        rows_read=rows_read,
+        rows_created=rows_created,
+        rows_updated=rows_updated,
+        rows_rejected=rows_rejected,
+        rejected_records=rejected_records,
+    )
+    db.commit()
 
     return {
+        "id": job_id,
+        "file_name": upload_file.filename,
+        "uploaded_by": actor_id,
+        "rows_read": rows_read,
+        "rows_created": rows_created,
+        "rows_updated": rows_updated,
+        "rows_rejected": rows_rejected,
         "total_records": len(results),
-        "created": created_count,
-        "updated": updated_count,
-        "successful": created_count + updated_count,
-        "rejected": rejected_count,
+        "created": rows_created,
+        "updated": rows_updated,
+        "successful": rows_created + rows_updated,
+        "rejected": rows_rejected,
         "records": results,
     }
