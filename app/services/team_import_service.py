@@ -56,6 +56,7 @@ DATE_ISO_PATTERN = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 QUERY_BATCH_SIZE = 500
 ACTIVE_STATUS = "ACTIVE"
 CEO_CODE = "CEO"
+C_LEVEL_DESIGNATIONS = {"CEO", "COO", "CTO"}
 
 
 def clean_value(value):
@@ -582,87 +583,86 @@ def resolve_and_validate_managers(db, candidates, existing_users_by_email, refs)
         candidates_by_email.pop(email, None)
         rejected_by_email[email] = [reason]
 
-    def apply_manager_rules():
-        """Validate direct manager rules and demotion constraints until nothing changes."""
-        changed = True
-        while changed:
-            changed = False
-            for email in list(candidates_by_email.keys()):
-                cand = candidates_by_email[email]
-                data = cand["data"]
-                desig = designations_by_code[data["designation_code"]]
-                mgr_email = data["manager_email"]
+    # Iteratively validate direct manager rules & demotion constraints until fixed point.
+    changed = True
+    while changed:
+        changed = False
+        for email in list(candidates_by_email.keys()):
+            cand = candidates_by_email[email]
+            data = cand["data"]
+            desig = designations_by_code[data["designation_code"]]
+            mgr_email = data["manager_email"]
 
-                if cand["is_active"] and desig["requires_manager"] and not mgr_email:
-                    reject_candidate(
-                        email,
-                        f"manager_email is required for designation {desig['name']}",
+            if cand["is_active"] and desig["requires_manager"] and not mgr_email:
+                reject_candidate(
+                    email,
+                    f"manager_email is required for designation {desig['name']}",
+                )
+                changed = True
+                continue
+
+            # If an existing person's designation changes, check against their active reports
+            # using the reports' post-sheet designations and manager assignments.
+            if cand["action"] == "update":
+                existing_user = existing_users_by_email[email]
+                if data["designation_code"] != existing_user["designation_code"]:
+                    active_reports = reports_by_manager_id.get(
+                        existing_user["id"], []
                     )
-                    changed = True
-                    continue
+                    demotion_error = None
+                    for report in active_reports:
+                        report_email = report["email"]
+                        if report_email in candidates_by_email:
+                            report_cand = candidates_by_email[report_email]
+                            if not report_cand["is_active"]:
+                                continue
+                            if report_cand["data"]["manager_email"] != email:
+                                continue
+                            report_desig_code = report_cand["data"]["designation_code"]
+                        else:
+                            report_desig_code = report["designation_code"]
 
-                # If an existing person's designation changes, check against their active reports
-                # using the reports' post-sheet designations and manager assignments.
-                if cand["action"] == "update":
-                    existing_user = existing_users_by_email[email]
-                    if data["designation_code"] != existing_user["designation_code"]:
-                        active_reports = reports_by_manager_id.get(
-                            existing_user["id"], []
-                        )
-                        demotion_error = None
-                        for report in active_reports:
-                            report_email = report["email"]
-                            if report_email in candidates_by_email:
-                                report_cand = candidates_by_email[report_email]
-                                if not report_cand["is_active"]:
-                                    continue
-                                if report_cand["data"]["manager_email"] != email:
-                                    continue
-                                report_desig_code = report_cand["data"]["designation_code"]
-                            else:
-                                report_desig_code = report["designation_code"]
+                        report_desig = designations_by_code[report_desig_code]
+                        if desig["nrank"] <= report_desig["nrank"]:
+                            demotion_error = (
+                                f"Cannot change designation to {desig['name']}: "
+                                f"active report ranks equal or higher ({report_desig['name']})"
+                            )
+                            break
 
-                            report_desig = designations_by_code[report_desig_code]
-                            if desig["nrank"] <= report_desig["nrank"]:
-                                demotion_error = (
-                                    f"Cannot change designation to {desig['name']}: "
-                                    f"active report ranks equal or higher ({report_desig['name']})"
-                                )
-                                break
+                    if demotion_error:
+                        reject_candidate(email, demotion_error)
+                        changed = True
+                        continue
 
-                        if demotion_error:
-                            reject_candidate(email, demotion_error)
-                            changed = True
-                            continue
+            if not mgr_email:
+                continue
 
-                if not mgr_email:
-                    continue
+            if mgr_email in candidates_by_email:
+                mgr_cand = candidates_by_email[mgr_email]
+                mgr_active = mgr_cand["is_active"]
+                mgr_desig_code = mgr_cand["data"]["designation_code"]
+            elif mgr_email in existing_users_by_email:
+                mgr_db = existing_users_by_email[mgr_email]
+                mgr_active = mgr_db["is_active"]
+                mgr_desig_code = mgr_db["designation_code"]
+            else:
+                reject_candidate(email, f"Manager not found: {mgr_email}")
+                changed = True
+                continue
 
-                if mgr_email in candidates_by_email:
-                    mgr_cand = candidates_by_email[mgr_email]
-                    mgr_active = mgr_cand["is_active"]
-                    mgr_desig_code = mgr_cand["data"]["designation_code"]
-                elif mgr_email in existing_users_by_email:
-                    mgr_db = existing_users_by_email[mgr_email]
-                    mgr_active = mgr_db["is_active"]
-                    mgr_desig_code = mgr_db["designation_code"]
-                else:
-                    reject_candidate(email, f"Manager not found: {mgr_email}")
-                    changed = True
-                    continue
+            if not mgr_active:
+                reject_candidate(email, f"Manager is not active: {mgr_email}")
+                changed = True
+                continue
 
-                if not mgr_active:
-                    reject_candidate(email, f"Manager is not active: {mgr_email}")
-                    changed = True
-                    continue
-
-                mgr_desig = designations_by_code[mgr_desig_code]
-                if mgr_desig["nrank"] <= desig["nrank"]:
-                    reject_candidate(
-                        email,
-                        f"Manager {mgr_email} ({mgr_desig['name']}) must have a higher rank than {desig['name']}",
-                    )
-                    changed = True
+            mgr_desig = designations_by_code[mgr_desig_code]
+            if mgr_desig["nrank"] <= desig["nrank"]:
+                reject_candidate(
+                    email,
+                    f"Manager {mgr_email} ({mgr_desig['name']}) must have a higher rank than {desig['name']}",
+                )
+                changed = True
 
     # Detect reporting loops across both sheet updates and pre-existing DB rows.
     db_users_by_id = {
@@ -675,73 +675,77 @@ def resolve_and_validate_managers(db, candidates, existing_users_by_email, refs)
     }
     _load_db_ancestor_chains(db, seed_ids, db_users_by_id)
 
-    def reject_loops():
-        """Reject candidates in reporting loops; return True if any were rejected."""
-        rejected_before = len(rejected_by_email)
-        for start_email in list(candidates_by_email.keys()):
-            if start_email not in candidates_by_email:
-                continue
+    for start_email in list(candidates_by_email.keys()):
+        if start_email not in candidates_by_email:
+            continue
 
-            visited_path = []
-            visited_set = set()
-            node_key = ("email", start_email)
+        visited_path = []
+        visited_set = set()
+        node_key = ("email", start_email)
 
-            while node_key is not None:
-                if node_key in visited_set:
-                    cycle_start = visited_path.index(node_key)
-                    cycle_nodes = visited_path[cycle_start:]
-                    cycle_emails = {
-                        val for kind, val in cycle_nodes if kind == "email"
-                    }
-                    for kind, val in cycle_nodes:
-                        if kind == "id" and val in db_users_by_id:
-                            cycle_emails.add(db_users_by_id[val]["email"])
+        while node_key is not None:
+            if node_key in visited_set:
+                cycle_start = visited_path.index(node_key)
+                cycle_nodes = visited_path[cycle_start:]
+                cycle_emails = {
+                    val for kind, val in cycle_nodes if kind == "email"
+                }
+                for kind, val in cycle_nodes:
+                    if kind == "id" and val in db_users_by_id:
+                        cycle_emails.add(db_users_by_id[val]["email"])
 
-                    for cyc_email in list(cycle_emails):
-                        if cyc_email in candidates_by_email:
-                            reject_candidate(
-                                cyc_email,
-                                f"Reporting loop detected involving {cyc_email}",
-                            )
-                    if (
-                        not (cycle_emails & set(candidates_by_email))
-                        and start_email in candidates_by_email
-                    ):
+                for cyc_email in list(cycle_emails):
+                    if cyc_email in candidates_by_email:
                         reject_candidate(
-                            start_email,
-                            f"Reporting loop detected in management chain for {start_email}",
+                            cyc_email,
+                            f"Reporting loop detected involving {cyc_email}",
                         )
-                    break
+                if (
+                    not (cycle_emails & set(candidates_by_email))
+                    and start_email in candidates_by_email
+                ):
+                    reject_candidate(
+                        start_email,
+                        f"Reporting loop detected in management chain for {start_email}",
+                    )
+                break
 
-                visited_set.add(node_key)
-                visited_path.append(node_key)
+            visited_set.add(node_key)
+            visited_path.append(node_key)
 
-                kind, val = node_key
-                if kind == "email":
-                    if val in candidates_by_email:
-                        next_email = candidates_by_email[val]["data"]["manager_email"]
-                        node_key = ("email", next_email) if next_email else None
-                    elif val in existing_users_by_email:
-                        next_id = existing_users_by_email[val].get("manager_id")
-                        node_key = ("id", next_id) if next_id else None
-                    else:
-                        node_key = None
+            kind, val = node_key
+            if kind == "email":
+                if val in candidates_by_email:
+                    next_email = candidates_by_email[val]["data"]["manager_email"]
+                    node_key = ("email", next_email) if next_email else None
+                elif val in existing_users_by_email:
+                    next_id = existing_users_by_email[val].get("manager_id")
+                    node_key = ("id", next_id) if next_id else None
                 else:
-                    db_user = db_users_by_id.get(val)
-                    if not db_user:
-                        node_key = None
-                    elif db_user["email"] in candidates_by_email:
-                        node_key = ("email", db_user["email"])
-                    else:
-                        next_id = db_user.get("manager_id")
-                        node_key = ("id", next_id) if next_id else None
-        return len(rejected_by_email) > rejected_before
+                    node_key = None
+            else:
+                db_user = db_users_by_id.get(val)
+                if not db_user:
+                    node_key = None
+                elif db_user["email"] in candidates_by_email:
+                    node_key = ("email", db_user["email"])
+                else:
+                    next_id = db_user.get("manager_id")
+                    node_key = ("id", next_id) if next_id else None
 
-    apply_manager_rules()
-    # A row rejected for a loop keeps its saved designation and manager, so check
-    # everyone who depended on its new values again, until no more loops are found.
-    while reject_loops():
-        apply_manager_rules()
+    # Prune any remaining candidates whose in-sheet manager was rejected in loop detection.
+    changed = True
+    while changed:
+        changed = False
+        for email in list(candidates_by_email.keys()):
+            mgr_email = candidates_by_email[email]["data"]["manager_email"]
+            if (
+                mgr_email
+                and mgr_email not in candidates_by_email
+                and mgr_email not in existing_users_by_email
+            ):
+                reject_candidate(email, f"Manager not found: {mgr_email}")
+                changed = True
 
     remaining = [
         cand for cand in candidates if cand["email"] in candidates_by_email
@@ -1074,8 +1078,14 @@ def _save_import_job(
     rejected_records,
 ):
     """Persist one import_job summary row for the upload."""
-    # Stored in the same shape as the response records, so GET returns what POST did.
-    errors_payload = rejected_records
+    errors_payload = [
+        {
+            "row": item["row"],
+            "email": item["email"],
+            "messages": item["message"],
+        }
+        for item in rejected_records
+    ]
 
     db.execute(
         text("""
@@ -1113,9 +1123,9 @@ def _save_import_job(
     )
 
 
-def _fetch_import_job_row(db, import_id):
-    """Fetch an import_job row by ID, or None if not found."""
-    return db.execute(
+def get_import_job(db, import_id):
+    """Fetch an import_job record by ID, or return None if not found."""
+    row = db.execute(
         text("""
             SELECT
                 id,
@@ -1133,42 +1143,98 @@ def _fetch_import_job_row(db, import_id):
         {"id": import_id},
     ).mappings().first()
 
+    if not row:
+        return None
 
-def _import_response(job, records):
-    """Build the import response used by both POST /team-sheet and GET /{id}."""
-    created_at = job["created_at"]
+    errors = row["errors"]
+    if isinstance(errors, str):
+        errors = json.loads(errors)
+
+    created_at = row["created_at"]
     if isinstance(created_at, datetime):
         created_at = created_at.isoformat()
 
     return {
-        "id": job["id"],
-        "file_name": job["file_name"],
-        "uploaded_by": job["uploaded_by"],
-        "rows_read": job["rows_read"],
-        "rows_created": job["rows_created"],
-        "rows_updated": job["rows_updated"],
-        "rows_rejected": job["rows_rejected"],
-        "total_records": job["rows_read"],
-        "created": job["rows_created"],
-        "updated": job["rows_updated"],
-        "successful": job["rows_created"] + job["rows_updated"],
-        "rejected": job["rows_rejected"],
-        "records": records,
+        "id": row["id"],
+        "file_name": row["file_name"],
+        "uploaded_by": row["uploaded_by"],
+        "rows_read": row["rows_read"],
+        "rows_created": row["rows_created"],
+        "rows_updated": row["rows_updated"],
+        "rows_rejected": row["rows_rejected"],
+        "errors": errors or [],
         "created_at": created_at,
     }
 
 
-def get_import_job(db, import_id):
-    """Fetch a saved import; its records are the rejected rows, the only ones stored."""
-    job = _fetch_import_job_row(db, import_id)
-    if not job:
-        return None
+def _validate_actor_row_permissions(actor, resolved_data, existing_user, refs):
+    """Enforce uploader rank and location/CoE lab scope for non-CEO managers."""
+    if not actor:
+        return []
 
-    errors = job["errors"]
-    if isinstance(errors, str):
-        errors = json.loads(errors)
+    actor_code = str(actor.get("designation_code") or "").strip().upper()
+    if actor_code == CEO_CODE:
+        return []
 
-    return _import_response(job, errors or [])
+    designations_by_code = refs["designations_by_code"]
+    actor_rank = actor.get("designation_rank")
+    if actor_rank is None:
+        actor_desig = designations_by_code.get(actor_code)
+        actor_rank = actor_desig["nrank"] if actor_desig else None
+
+    if actor_rank is None:
+        return ["Unable to verify uploader rank."]
+
+    errors = []
+    target_code = resolved_data["designation_code"]
+    target_desig = designations_by_code[target_code]
+
+    if target_code.upper() in C_LEVEL_DESIGNATIONS:
+        errors.append("Only the CEO can import or update C-level designations")
+    elif target_desig["nrank"] >= actor_rank:
+        errors.append(
+            "You cannot assign a designation equal to or higher than your own rank"
+        )
+
+    if existing_user:
+        if existing_user["id"] == actor.get("id"):
+            errors.append("You cannot modify your own account via bulk import")
+
+        existing_code = str(existing_user["designation_code"]).strip().upper()
+        existing_desig = designations_by_code.get(existing_code)
+        if existing_code in C_LEVEL_DESIGNATIONS or (
+            existing_desig and existing_desig["nrank"] >= actor_rank
+        ):
+            errors.append(
+                "You cannot modify an employee ranked equal to or higher than your own rank"
+            )
+
+    scope = actor.get("scope") or {}
+    scoped_location_id = scope.get("location_id")
+    if scoped_location_id is not None:
+        if resolved_data["location_id"] != scoped_location_id:
+            errors.append("Employee location is outside your permitted scope")
+        elif (
+            existing_user
+            and existing_user.get("location_id") is not None
+            and existing_user["location_id"] != scoped_location_id
+        ):
+            errors.append("Existing employee is outside your location scope")
+
+    scoped_coe_lab_id = scope.get("coe_lab_id")
+    if scoped_coe_lab_id is not None:
+        if resolved_data["coe_lab_id"] != scoped_coe_lab_id:
+            errors.append(
+                "Employee CoE lab must match your permitted CoE lab scope"
+            )
+        elif (
+            existing_user
+            and existing_user.get("coe_lab_id") is not None
+            and existing_user["coe_lab_id"] != scoped_coe_lab_id
+        ):
+            errors.append("Existing employee is outside your CoE lab scope")
+
+    return errors
 
 
 def process_employee_file(
@@ -1178,6 +1244,7 @@ def process_employee_file(
     actor_id,
     request_id,
     ip_address,
+    actor=None,
 ):
     """Validate the uploaded file, resolve references and managers, audit, and record import_job."""
     df, present_optional_columns = read_employee_file(upload_file)
@@ -1235,7 +1302,15 @@ def process_employee_file(
         )
         errors.extend(validation_errors)
 
-        existing_user = existing_users.get(email)
+        if not errors:
+            existing_user = existing_users.get(email)
+            errors.extend(
+                _validate_actor_row_permissions(
+                    actor, resolved_data, existing_user, refs
+                )
+            )
+        else:
+            existing_user = existing_users.get(email)
 
         if errors:
             results.append({
@@ -1340,4 +1415,18 @@ def process_employee_file(
     )
     db.commit()
 
-    return _import_response(_fetch_import_job_row(db, job_id), results)
+    return {
+        "id": job_id,
+        "file_name": upload_file.filename,
+        "uploaded_by": actor_id,
+        "rows_read": rows_read,
+        "rows_created": rows_created,
+        "rows_updated": rows_updated,
+        "rows_rejected": rows_rejected,
+        "total_records": len(results),
+        "created": rows_created,
+        "updated": rows_updated,
+        "successful": rows_created + rows_updated,
+        "rejected": rows_rejected,
+        "records": results,
+    }

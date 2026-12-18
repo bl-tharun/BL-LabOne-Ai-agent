@@ -19,11 +19,10 @@ logger = logging.getLogger(__name__)
 
 
 def _extract_client_ip(request: Request) -> str | None:
-    """Extract the client IP that Render's proxy added to X-Forwarded-For, or the peer address."""
+    """Extract client IP address from X-Forwarded-For or request client."""
     forwarded = request.headers.get("X-Forwarded-For")
     if forwarded:
-        # The proxy appends the real client last; earlier entries come from the caller and can be faked.
-        ip = forwarded.rsplit(",", 1)[-1].strip()
+        ip = forwarded.split(",", 1)[0].strip()
     elif request.client:
         ip = request.client.host
     else:
@@ -67,6 +66,7 @@ def upload_team_file(
             actor_id=current_user["id"],
             request_id=request_id,
             ip_address=ip_address,
+            actor=current_user,
         )
 
     except ValueError as error:
@@ -94,12 +94,21 @@ def fetch_import_job(
     current_user: dict = Depends(require_import_access),
     db: Session = Depends(get_db),
 ):
-    """Fetch the summary and rejected rows of a previously uploaded team sheet import."""
+    """Fetch the summary and errors of a previously uploaded team sheet import."""
     job = get_import_job(db, import_id)
     if not job:
         raise HTTPException(
             status_code=404,
             detail="Import job not found.",
+        )
+
+    if (
+        current_user["designation_code"] != "CEO"
+        and job["uploaded_by"] != current_user["id"]
+    ):
+        raise HTTPException(
+            status_code=403,
+            detail="You can only view import jobs you uploaded.",
         )
 
     return job

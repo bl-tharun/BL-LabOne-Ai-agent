@@ -7,7 +7,7 @@ from fastapi import HTTPException, Security
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 
-CEO_CODE = "CEO"
+DEFAULT_MIN_IMPORT_RANK = os.getenv('MIN_IMPORT_RANK')
 
 bearer_scheme = HTTPBearer(auto_error=False)
 
@@ -23,10 +23,18 @@ def _get_backend_base_url() -> str:
     return base_url
 
 
+def get_min_import_rank() -> int:
+    """Return the minimum exclusive rank required to use team sheet import."""
+    raw = os.getenv("MIN_IMPORT_RANK")
+    if raw is None or not raw.strip():
+        return DEFAULT_MIN_IMPORT_RANK
+    return int(raw.strip())
+
+
 def require_import_access(
     credentials: HTTPAuthorizationCredentials | None = Security(bearer_scheme),
 ) -> dict:
-    """Verify the caller via /api/v1/me and allow only the CEO (US-02)."""
+    """Verify caller via /api/v1/me and enforce import designation permission."""
     if (
         not credentials
         or credentials.scheme.lower() != "bearer"
@@ -73,16 +81,44 @@ def require_import_access(
         if isinstance(designation, dict)
         else payload.get("designationCode")
     )
+    designation_rank = (
+        designation.get("rank") if isinstance(designation, dict) else None
+    )
+
     if not user_id:
         raise HTTPException(
             status_code=401,
             detail="Invalid user identity returned by authentication service.",
         )
 
-    if str(designation_code or "").strip().upper() != CEO_CODE:
+    normalized_code = str(designation_code or "").strip().upper()
+    parsed_rank = int(designation_rank) if designation_rank is not None else None
+    min_rank = get_min_import_rank()
+
+    if parsed_rank is None or parsed_rank <= min_rank:
         raise HTTPException(
             status_code=403,
-            detail="Only the CEO can import or view team sheets.",
+            detail=f"Only users with rank above {min_rank} can import or view team sheets.",
         )
 
-    return {"id": str(user_id)}
+    raw_scope = payload.get("scope") or {}
+    scope = {
+        "level": raw_scope.get("level") if isinstance(raw_scope, dict) else None,
+        "location_id": (
+            raw_scope.get("locationId") if isinstance(raw_scope, dict) else None
+        ),
+        "coe_lab_id": (
+            raw_scope.get("coeLabId") if isinstance(raw_scope, dict) else None
+        ),
+    }
+
+    return {
+        "id": str(user_id),
+        "designation_code": normalized_code,
+        "designation_rank": parsed_rank,
+        "scope": scope,
+    }
+
+
+# Backward-compatible alias.
+require_ceo = require_import_access

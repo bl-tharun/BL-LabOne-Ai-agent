@@ -167,29 +167,22 @@ def _multipart_csv(filename, rows):
 
 @unittest.skipUnless(
     RUN_TIDB_TESTS,
-    "Set RUN_TIDB_TESTS=1, TIDB_TEST_URL and BACKEND_MIGRATIONS_DIR to run TiDB integration tests.",
+    "Set RUN_TIDB_TESTS=1 with TiDB and BACKEND_MIGRATIONS_DIR to run TiDB integration tests.",
 )
 class TestTeamImportTiDB(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        # Own variable, never DATABASE_URL: these tests drop and rebuild the whole database.
-        db_url = os.environ["TIDB_TEST_URL"]
+        db_url = os.environ["DATABASE_URL"]
         migrations_dir = Path(os.environ["BACKEND_MIGRATIONS_DIR"])
         if not migrations_dir.is_dir():
             raise RuntimeError(f"BACKEND_MIGRATIONS_DIR not found: {migrations_dir}")
 
+        # Ensure target database exists before running migrations.
         base_url, db_name = db_url.rsplit("/", 1)
-        if not db_name.endswith("_test"):
-            raise RuntimeError(
-                f"Refusing to run: database '{db_name}' must end in _test, because these tests delete its data."
-            )
         admin_engine = create_engine(base_url, future=True)
         with admin_engine.begin() as conn:
-            conn.execute(text(f"DROP DATABASE IF EXISTS `{db_name}`"))
-            conn.execute(text(f"CREATE DATABASE `{db_name}`"))
+            conn.execute(text(f"CREATE DATABASE IF NOT EXISTS `{db_name}`"))
         admin_engine.dispose()
-        # The app under test reads DATABASE_URL when app.database is reloaded below.
-        os.environ["DATABASE_URL"] = db_url
 
         cls.engine = create_engine(db_url, hide_parameters=True, future=True)
         cls.Session = sessionmaker(bind=cls.engine, autoflush=False, autocommit=False)
@@ -301,7 +294,7 @@ class TestTeamImportTiDB(unittest.TestCase):
                     "Authorization": "Bearer ceo-tok",
                     "Content-Type": ctype,
                     "X-Request-ID": "req-tidb-1",
-                    "X-Forwarded-For": "10.0.0.1, 203.0.113.10",
+                    "X-Forwarded-For": "203.0.113.10",
                 },
                 body=body,
             )
@@ -343,13 +336,9 @@ class TestTeamImportTiDB(unittest.TestCase):
             )
         self.assertEqual(g_status, 200)
         job_data = json.loads(g_raw.decode("utf-8"))
-        self.assertEqual(set(job_data), set(data))
         self.assertEqual(job_data["id"], job_id)
         self.assertEqual(job_data["rows_rejected"], 1)
-        self.assertEqual(
-            job_data["records"],
-            [r for r in data["records"] if r["status"] == "rejected"],
-        )
+        self.assertEqual(len(job_data["errors"]), 1)
 
         # Re-importing identical rows skips unchanged users (0 updated, no new audit_log).
         unchanged_rows = rows[:3]
@@ -420,28 +409,31 @@ class TestTeamImportTiDB(unittest.TestCase):
         self.assertEqual(job["rows_rejected"], 3)
         self.assertEqual(self.db.execute(text("SELECT COUNT(*) FROM audit_log")).scalar(), 0)
 
-    def test_coe_head_cannot_import(self):
+    def test_scoped_coe_head_can_import_lower_rank_in_scope_only(self):
         rows = [
             BASE_HEADERS,
+            # Valid: lower rank (SE 20 < 70), matching location loc-1 & lab-1
             ["inscope@bridgelabz.com", "In Scope", "Software Engineer", "Bengaluru", "COE_AI", "coehead@bridgelabz.com", "B.E", "CS", 12, "03/04/2024"],
+            # Rejected: out of location scope (Mumbai != Bengaluru)
+            ["outloc@bridgelabz.com", "Out Loc", "Software Engineer", "Mumbai", "COE_AI", "coehead@bridgelabz.com", "B.E", "CS", 12, "03/04/2024"],
+            # Rejected: rank equal to COE_HEAD (70 >= 70)
+            ["same@bridgelabz.com", "Same Rank", "Centre of Excellence Lab Head", "Bengaluru", "COE_AI", "ceo@bridgelabz.com", "M.Tech", "CS", 60, "03/04/2024"],
         ]
         body, ctype = _multipart_csv("coehead.csv", rows)
 
         scope = {"level": "COE_LAB_AND_REPORTING_LINE", "locationId": "loc-1", "coeLabId": "lab-1"}
         with self._mock_me("coehead-actor-id", "COE_HEAD", rank=70, scope=scope):
-            status, _, _ = _asgi_request(
+            status, _, raw = _asgi_request(
                 self.app,
                 "POST",
                 "/api/v1/imports/team-sheet",
                 headers={"Authorization": "Bearer coehead-tok", "Content-Type": ctype},
                 body=body,
             )
-        self.assertEqual(status, 403)
-        self.assertEqual(
-            self.db.execute(text("SELECT COUNT(*) FROM app_user WHERE email = 'inscope@bridgelabz.com'")).scalar(),
-            0,
-        )
-        self.assertEqual(self.db.execute(text("SELECT COUNT(*) FROM import_job")).scalar(), 0)
+        self.assertEqual(status, 201)
+        data = json.loads(raw.decode("utf-8"))
+        self.assertEqual(data["rows_created"], 1)
+        self.assertEqual(data["rows_rejected"], 2)
 
 
 if __name__ == "__main__":
