@@ -15,7 +15,6 @@ from sqlalchemy.exc import DataError
 
 from app.services.team_import_service import (
     MAX_FILE_SIZE_BYTES,
-    _validate_actor_row_permissions,
     parse_joined_on,
     persist_employees,
     read_employee_file,
@@ -325,7 +324,7 @@ class TestTeamImportUnit(unittest.TestCase):
                 self.assertEqual(set(body.keys()), {"type", "title", "status", "detail"})
                 self.assertEqual(body["status"], 401)
 
-                # 2. Signed-in non-CEO engineer (rank 20 <= 50) -> 403 Problem JSON
+                # 2. Signed-in engineer (not the CEO) -> 403 Problem JSON
                 eng_resp = MagicMock()
                 eng_resp.read.return_value = json.dumps({
                     "id": "eng-1",
@@ -400,21 +399,18 @@ class TestTeamImportUnit(unittest.TestCase):
                 self.assertEqual(status, 201)
                 self.assertEqual(json.loads(raw.decode("utf-8"))["id"], "job-123")
 
-                # 6. Signed-in CoE Head allowed to upload (201) and view own import (200),
-                #    but blocked from viewing another user's import (403).
+                # 6. Only the CEO can import: a CoE Lab Head is refused (403) and nothing runs.
                 coe_head_resp = MagicMock()
                 coe_head_resp.read.return_value = json.dumps({
                     "id": "coe-head-1",
                     "designation": {"code": "COE_HEAD", "rank": 70},
-                    "scope": {"level": "COE_LAB_AND_REPORTING_LINE", "locationId": "loc-1", "coeLabId": "lab-1"},
                 }).encode("utf-8")
                 coe_head_cm = MagicMock()
                 coe_head_cm.__enter__.return_value = coe_head_resp
                 with patch("urllib.request.urlopen", return_value=coe_head_cm), patch(
-                    "app.routes.team_import.process_employee_file",
-                    return_value={"id": "job-456", "rows_created": 1},
-                ):
-                    status, _, raw = _asgi_request(
+                    "app.routes.team_import.process_employee_file"
+                ) as process:
+                    status, _, _ = _asgi_request(
                         app,
                         "POST",
                         "/api/v1/imports/team-sheet",
@@ -424,59 +420,50 @@ class TestTeamImportUnit(unittest.TestCase):
                         },
                         body=body_bytes,
                     )
-                self.assertEqual(status, 201)
-
-                with patch("urllib.request.urlopen", return_value=coe_head_cm), patch(
-                    "app.routes.team_import.get_import_job",
-                    return_value={"id": "job-other", "uploaded_by": "ceo-1"},
-                ):
-                    status, _, _ = _asgi_request(
-                        app,
-                        "GET",
-                        "/api/v1/imports/job-other",
-                        headers={"Authorization": "Bearer coe-head-token"},
-                    )
                 self.assertEqual(status, 403)
+                process.assert_not_called()
             finally:
                 app.dependency_overrides.clear()
 
-    def test_non_ceo_uploader_rank_and_scope_permissions(self):
+    def test_ranks_rechecked_after_loop_rejection(self):
         refs = {
             "designations_by_code": {
-                "SE": {"code": "SE", "name": "Software Engineer", "nrank": 20},
-                "COE_HEAD": {"code": "COE_HEAD", "name": "CoE Head", "nrank": 70},
-                "COO": {"code": "COO", "name": "Chief Operating Officer", "nrank": 80},
-                "CEO": {"code": "CEO", "name": "Chief Executive Officer", "nrank": 100},
+                "SE": {"code": "SE", "name": "Software Engineer", "nrank": 20, "requires_manager": True},
+                "SSE": {"code": "SSE", "name": "Senior Software Engineer", "nrank": 30, "requires_manager": True},
+                "MODULE_LEAD": {"code": "MODULE_LEAD", "name": "Module Lead", "nrank": 50, "requires_manager": True},
+                "ENG_LEAD": {"code": "ENG_LEAD", "name": "Engineering Lead", "nrank": 60, "requires_manager": True},
             }
         }
-        actor = {
-            "id": "coe-head-1",
-            "designation_code": "COE_HEAD",
-            "designation_rank": 70,
-            "scope": {"level": "COE_LAB_AND_REPORTING_LINE", "location_id": "loc-1", "coe_lab_id": "lab-1"},
+        # lead@ already reports to m@ in the database, so making lead@ m@'s manager is a loop.
+        existing_users = {
+            "m@bridgelabz.com": {"id": "u-m", "email": "m@bridgelabz.com", "designation_code": "SE", "manager_id": "u-ceo", "is_active": True},
+            "lead@bridgelabz.com": {"id": "u-lead", "email": "lead@bridgelabz.com", "designation_code": "ENG_LEAD", "manager_id": "u-m", "is_active": True},
         }
-        valid_row = {
-            "designation_code": "SE",
-            "location_id": "loc-1",
-            "coe_lab_id": "lab-1",
-        }
-        self.assertEqual(_validate_actor_row_permissions(actor, valid_row, None, refs), [])
+        candidates = [
+            {
+                "row": 2,
+                "email": "m@bridgelabz.com",
+                "action": "update",
+                "is_active": True,
+                "data": {"designation_code": "MODULE_LEAD", "manager_email": "lead@bridgelabz.com"},
+            },
+            {
+                # Outranked by m@ only if m@'s promotion is saved.
+                "row": 3,
+                "email": "new@bridgelabz.com",
+                "action": "create",
+                "is_active": True,
+                "data": {"designation_code": "SSE", "manager_email": "m@bridgelabz.com"},
+            },
+        ]
+        with patch("app.services.team_import_service.get_active_direct_reports", return_value={}), patch(
+            "app.services.team_import_service._load_db_ancestor_chains"
+        ):
+            valid, rejected = resolve_and_validate_managers(MagicMock(), candidates, existing_users, refs)
 
-        # Out-of-scope location & blank CoE lab rejected for scoped CoE Head.
-        out_of_scope = {"designation_code": "SE", "location_id": "loc-2", "coe_lab_id": None}
-        errs = _validate_actor_row_permissions(actor, out_of_scope, None, refs)
-        self.assertTrue(any("location" in e.lower() for e in errs))
-        self.assertTrue(any("coe lab" in e.lower() for e in errs))
-
-        # Equal rank or C-level target rejected.
-        equal_rank = {"designation_code": "COE_HEAD", "location_id": "loc-1", "coe_lab_id": "lab-1"}
-        self.assertTrue(_validate_actor_row_permissions(actor, equal_rank, None, refs))
-        c_level = {"designation_code": "COO", "location_id": "loc-1", "coe_lab_id": "lab-1"}
-        self.assertTrue(_validate_actor_row_permissions(actor, c_level, None, refs))
-
-        # CEO bypasses non-CEO restrictions.
-        ceo_actor = {"id": "ceo-1", "designation_code": "CEO", "designation_rank": 100, "scope": {}}
-        self.assertEqual(_validate_actor_row_permissions(ceo_actor, c_level, None, refs), [])
+        self.assertEqual(valid, [])
+        self.assertIn("Reporting loop", rejected["m@bridgelabz.com"][0])
+        self.assertIn("must have a higher rank", rejected["new@bridgelabz.com"][0])
 
 
 if __name__ == "__main__":
