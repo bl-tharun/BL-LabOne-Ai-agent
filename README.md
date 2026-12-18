@@ -51,10 +51,10 @@ BL-LabOne-Ai-agent/
 
 ## 3. Team Sheet Import API
 
-All import endpoints require `Authorization: Bearer <token>`, verified via the backend `GET /api/v1/me` endpoint, and are restricted to users with `designation.rank > 50` (configurable via `MIN_IMPORT_RANK`; `401` if missing/invalid token, `403` if rank <= 50, `503` if backend unreachable). Non-CEO uploaders may only import/update people ranked strictly below themselves, cannot modify C-level accounts, and are constrained to their own `locationId` and `coeLabId` scope. Errors are returned as `application/problem+json` (`type`, `title`, `status`, `detail`).
+All import endpoints require `Authorization: Bearer <token>`, verified via the backend `GET /api/v1/me` endpoint, and are restricted to the CEO (`designation.code` `CEO`, US-02; `401` if missing/invalid token, `403` for anyone else, `503` if backend unreachable). Errors are returned as `application/problem+json` (`type`, `title`, `status`, `detail`).
 
 - `POST /api/v1/imports/team-sheet` — Uploads a `.csv` (UTF-8) or `.xlsx` file (max 5 MB) and returns `201 Created` with the import `id`, row counts, and per-row results.
-- `GET /api/v1/imports/{id}` — Fetches the stored `import_job` summary and rejected row details (`404` if not found).
+- `GET /api/v1/imports/{id}` — Returns the same fields as the upload; `records` holds only the rejected rows, the only ones stored (`404` if not found).
 
 ### Expected Excel / CSV Columns
 
@@ -96,7 +96,6 @@ TIDB_SSL_CA=isrgrootx1.pem
 
 BACKEND_BASE_URL=<your-java-backend-url>
 CORS_ORIGINS=https://bl-labone-frontend.onrender.com,http://localhost:5173
-MIN_IMPORT_RANK=50
 ```
 
 **Important:**
@@ -121,11 +120,11 @@ Unit tests (offline):
 python -m unittest discover -s tests -p "test_*_unit.py" -v
 ```
 
-TiDB migration integration tests (requires a running TiDB instance and `BL-LabOne-Backend` migrations):
+TiDB migration integration tests (requires a throwaway TiDB, e.g. `docker run -p 4000:4000 pingcap/tidb:v8.5.7`, and the `BL-LabOne-Backend` migrations). They **drop and rebuild** the database in `TIDB_TEST_URL`, whose name must end in `_test`; CI runs them on every pull request:
 ```cmd
 set RUN_TIDB_TESTS=1
 set BACKEND_MIGRATIONS_DIR=..\BL-LabOne-Backend\src\main\resources\db\migration
-set DATABASE_URL=mysql+pymysql://root@127.0.0.1:4000/labone_db
+set TIDB_TEST_URL=mysql+pymysql://root@127.0.0.1:4000/labone_test
 python -m unittest discover -s tests -v
 ```
 

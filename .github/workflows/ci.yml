@@ -1,0 +1,52 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [dev, staging, main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Build and test
+    runs-on: ubuntu-latest
+    services:
+      tidb:
+        image: pingcap/tidb:v8.5.7
+        ports:
+          - 4000:4000
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # The schema belongs to the backend repo; the TiDB tests apply its Flyway migrations.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: bl-tharun/BL-LabOne-Backend
+          ref: dev
+          path: backend
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -r requirements.txt
+      - name: Wait for TiDB
+        run: |
+          python - <<'EOF'
+          import time, pymysql
+          for _ in range(60):
+              try:
+                  pymysql.connect(host="127.0.0.1", port=4000, user="root").close()
+                  break
+              except pymysql.err.OperationalError:
+                  time.sleep(2)
+          else:
+              raise SystemExit("TiDB did not start")
+          EOF
+      - name: Run tests
+        run: python -m unittest discover -s tests -v
+        env:
+          RUN_TIDB_TESTS: "1"
+          TIDB_TEST_URL: mysql+pymysql://root@127.0.0.1:4000/labone_test
+          BACKEND_MIGRATIONS_DIR: backend/src/main/resources/db/migration
+          BACKEND_BASE_URL: http://backend.test
