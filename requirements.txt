@@ -1,0 +1,34 @@
+fastapi==0.165.1 # FastAPI - Framework for building REST APIs
+uvicorn==0.55.0 # Uvicorn - ASGI server to run the FastAPI application
+
+# SQLAlchemy - ORM for database models, queries and transactions
+# Used to connect and interact with TiDB Cloud
+SQLAlchemy==2.1.9
+
+# PyMySQL - MySQL-compatible database driver
+# Used for connecting SQLAlchemy to TiDB Cloud
+PyMySQL==1.2.4
+
+# Pandas - Read, process, clean and validate Excel and CSV files
+# Used in Team Import functionality
+pandas==3.1.2
+
+# OpenPyXL - Read and write Excel (.xlsx) files
+# Used by Pandas for Excel file processing
+openpyxl==3.1.5
+
+# Python Multipart - Handle multipart/form-data file uploads
+# Required for Excel and CSV uploads through FastAPI
+python-multipart==0.0.34
+
+# Pydantic - Data validation and serialization
+# Used for request and response schemas
+pydantic==2.14.4
+
+# Pydantic Settings - Manage application configuration
+pydantic-settings==2.16.4
+
+# Python Dotenv - Load environment variables from the .env file
+# Used to load TiDB database credentials securely
+python-dotenv==1.2.4
+

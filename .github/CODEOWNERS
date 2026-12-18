@@ -1,0 +1,11 @@
+# LabOne AI agent code owners (decision D-27 in BL-LabOne-Backend/DECISIONS.md).
+# The last matching pattern wins. Any one listed owner's approval satisfies the review rule.
+# Owners need write access to the repo, or GitHub ignores them.
+# TODO: add QA (Abinaya) once their GitHub handle is known.
+
+# Default: lead + AI agent owner
+*            @bl-tharun @BL-Eswarraj
+
+# Lead only: CI and project rules
+/.github/    @bl-tharun
+/CLAUDE.md   @bl-tharun
